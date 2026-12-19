@@ -6,7 +6,7 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR AND NOT DEFINED CMAKE_CXX_STANDA
     set(CMAKE_CXX_STANDARD 26)
 endif()
 
-add_library(fconf STATIC src/core.cpp src/ini.cpp src/json.cpp src/toml.cpp)
+add_library(fconf STATIC src/core.cpp src/ini.cpp src/json.cpp src/toml.cpp src/toml_scalar.cpp)
 add_library(fconf::fconf ALIAS fconf)
 target_include_directories(fconf PUBLIC
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
@@ -31,7 +31,6 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
     include(GNUInstallDirs)
     install(TARGETS fconf EXPORT fconfTargets ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
     install(DIRECTORY include/ DESTINATION include)
-    install(FILES third_party/tomlplusplus.LICENSE DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/fconf")
     install(EXPORT fconfTargets FILE fconf-config.cmake NAMESPACE fconf::
             DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/fconf")
 endif()

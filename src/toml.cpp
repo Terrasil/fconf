@@ -1,110 +1,347 @@
 #include "internal.hpp"
 
-#include <algorithm>
-#include <bit>
-#include <locale>
-#include <sstream>
-
-// Keep this private, bounded copy independent of the application's own toml++.
-#define toml fconf_toml_vendor
-#define TOML_ENABLE_FORMATTERS 0
-#define TOML_MAX_NESTED_VALUES 64
-#define TOML_FLOAT_CHARCONV 1
-#include "../third_party/toml.hpp"
-#undef toml
-
 namespace fconf::detail {
 namespace {
 
-namespace vendor = ::fconf_toml_vendor;
-
-position at(vendor::source_position start) noexcept {
-    return {start.line, start.column};
+constexpr bool bare(char c) noexcept {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '-' || c == '_';
 }
 
-template<class T>
-temporal to_temporal(temporal_kind kind, const T& value) {
-    std::ostringstream stream;
-    stream.exceptions(std::ios_base::badbit | std::ios_base::failbit);
-    stream.imbue(std::locale::classic());
-    stream << value;
-    return {kind, std::move(stream).str()};
+constexpr bool blank(char c) noexcept { return c == ' ' || c == '\t'; }
+constexpr bool line_break(char c) noexcept { return c == '\r' || c == '\n'; }
+constexpr bool control(char c) noexcept {
+    return (static_cast<unsigned char>(c) < 0x20 && c != '\t') || c == '\x7f';
 }
 
-node convert_toml(vendor::node& source, budget& b, std::size_t depth) {
-    const auto pos = at(source.source().begin);
-    b.take(depth, pos);
+// Only tables that can still be extended need declaration state. An ordinary
+// value (including an inline table) has no entry and is closed to further keys.
+enum class declaration { implicit, dotted, header, array };
+struct table_state {
+    declaration kind = declaration::implicit;
+    std::map<std::string, table_state, std::less<>> children;
+};
 
-    if (auto* table = source.as_table()) {
-        node::object fields;
-        for (auto&& [key, child] : *table) {
-            if (key.str().find('\0') != std::string_view::npos)
-                fail(errc::invalid_encoding, at(key.source().begin), "NUL in TOML key");
-            fields.emplace_hint(fields.end(), key.str(), convert_toml(child, b, depth + 1));
+struct scope {
+    node::object* entries;
+    table_state* state;
+    std::size_t depth;
+};
+
+class toml_reader {
+    std::string_view input;
+    budget& bounds;
+    std::size_t offset = 0;
+    position pos{};
+
+    [[nodiscard]] bool done() const noexcept { return offset == input.size(); }
+    [[nodiscard]] char peek() const noexcept { return done() ? '\0' : input[offset]; }
+    [[nodiscard]] bool starts(std::string_view token) const noexcept {
+        return input.substr(offset).starts_with(token);
+    }
+    void advance(std::size_t n = 1) noexcept {
+        offset += n;
+        pos.column += n;
+    }
+    bool take(char c) noexcept {
+        if (peek() != c) return false;
+        advance();
+        return true;
+    }
+    void expect(char c, const char* message) {
+        if (!take(c)) fail(errc::syntax, pos, message);
+    }
+    void spaces() noexcept {
+        while (blank(peek())) advance();
+    }
+    bool newline() {
+        if (!line_break(peek())) return false;
+        if (peek() == '\r' && !starts("\r\n"))
+            fail(errc::syntax, pos, "Expected LF after CR");
+        offset += peek() == '\r' ? 2 : 1;
+        ++pos.line;
+        pos.column = 1;
+        return true;
+    }
+    void comment() {
+        if (!take('#')) return;
+        while (!done() && !line_break(peek())) {
+            if (control(peek())) fail(errc::syntax, pos, "Control character in TOML comment");
+            advance();
         }
-        return {std::move(fields), pos};
     }
-    if (auto* array = source.as_array()) {
-        node::array elements;
-        elements.reserve(array->size());
-        for (auto& child : *array)
-            elements.push_back(convert_toml(child, b, depth + 1));
-        return {std::move(elements), pos};
+    void skip_lines() {
+        do {
+            spaces();
+            comment();
+        } while (newline());
     }
-    if (auto* text = source.as_string()) {
-        if (text->get().find('\0') != std::string::npos)
-            fail(errc::invalid_encoding, pos, "NUL in TOML string");
-        return {std::move(text->get()), pos};
+
+    // Decode one TOML Unicode scalar. Surrogate pairs are not TOML escapes.
+    std::uint32_t unicode(unsigned count, position begin) {
+        std::uint32_t cp = 0;
+        for (unsigned i = 0; i < count; ++i) {
+            const char c = peek();
+            cp <<= 4;
+            if (c >= '0' && c <= '9') cp |= static_cast<std::uint32_t>(c - '0');
+            else if (c >= 'a' && c <= 'f') cp |= static_cast<std::uint32_t>(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') cp |= static_cast<std::uint32_t>(c - 'A' + 10);
+            else fail(errc::syntax, pos, "Expected a hexadecimal digit in TOML escape");
+            advance();
+        }
+        if (!cp || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff))
+            fail(errc::invalid_encoding, begin, "Invalid or zero Unicode scalar in TOML");
+        return cp;
     }
-    if (const auto* integer = source.as_integer()) return {integer->get(), pos};
-    if (const auto* floating = source.as_floating_point()) {
-        // Check the IEEE 754 exponent directly, including in finite-math builds.
-        constexpr std::uint64_t exponent = 0x7ff0000000000000ULL;
-        if ((std::bit_cast<std::uint64_t>(floating->get()) & exponent) == exponent)
-            fail(errc::out_of_range, pos, "Non-finite TOML number");
-        return {floating->get(), pos};
+
+    std::string quoted(bool key) {
+        const auto start = pos;
+        const auto limit = key ? bounds.lim.max_key_bytes : bounds.lim.max_string_bytes;
+        const char quote = peek();
+        advance();
+        const bool multi = starts(quote == '"' ? "\"\"" : "''");
+        if (multi) {
+            if (key) fail(errc::syntax, start, "Multiline TOML key");
+            advance(2);
+            newline();
+        }
+        std::string out;
+        const auto append = [&](char ch) {
+            if (out.size() >= limit) fail(errc::limit_exceeded, start, "TOML string or key too long");
+            out += ch;
+        };
+        while (!done()) {
+            if (take(quote)) {
+                if (!multi) return out;
+                if (take(quote)) {
+                    if (take(quote)) {
+                        // Four or five quotes include one or two literal quotes.
+                        if (take(quote)) append(quote);
+                        if (take(quote)) append(quote);
+                        return out;
+                    }
+                    append(quote);
+                }
+                append(quote);
+                continue;
+            }
+            if (multi && newline()) {
+                append('\n');
+                continue;
+            }
+            if (control(peek())) fail(errc::syntax, pos, "Control character in TOML string");
+            if (quote == '\'' || peek() != '\\') {
+                append(peek());
+                advance();
+                continue;
+            }
+            const auto escape = pos;
+            advance();
+            if (multi && (blank(peek()) || line_break(peek()))) {
+                spaces();
+                if (!newline()) fail(errc::syntax, escape, "Expected newline after TOML continuation");
+                do { spaces(); } while (newline());
+                continue;
+            }
+            if (done()) break;
+            const char code = peek();
+            advance();
+            switch (code) {
+                case '"': case '\\': append(code); break;
+                case 'b': append('\b'); break;
+                case 't': append('\t'); break;
+                case 'n': append('\n'); break;
+                case 'f': append('\f'); break;
+                case 'r': append('\r'); break;
+                case 'u': append_utf8(unicode(4, escape), append); break;
+                case 'U': append_utf8(unicode(8, escape), append); break;
+                default: fail(errc::syntax, escape, "Unknown TOML escape");
+            }
+        }
+        fail(errc::syntax, start, "Unterminated TOML string");
     }
-    if (const auto* boolean = source.as_boolean()) return {boolean->get(), pos};
-    if (const auto* date = source.as_date())
-        return {to_temporal(temporal_kind::date, date->get()), pos};
-    if (const auto* time = source.as_time())
-        return {to_temporal(temporal_kind::time, time->get()), pos};
-    if (const auto* dt = source.as_date_time()) {
-        const auto kind = dt->get().is_local() ? temporal_kind::date_time : temporal_kind::offset_date_time;
-        return {to_temporal(kind, dt->get()), pos};
+
+    std::string key_part() {
+        if (peek() == '"' || peek() == '\'') return quoted(true);
+        const auto at = pos;
+        const auto begin = offset;
+        while (bare(peek())) advance();
+        if (offset == begin) fail(errc::syntax, pos, "Expected TOML key");
+        if (offset - begin > bounds.lim.max_key_bytes)
+            fail(errc::limit_exceeded, at, "TOML key too long");
+        return std::string(input.substr(begin, offset - begin));
     }
-    fail(errc::syntax, pos, "Unsupported TOML value");
-}
+
+    void room(std::size_t count, position where) const {
+        if (count >= bounds.lim.max_container_size)
+            fail(errc::limit_exceeded, where, "Too many entries in TOML container");
+    }
+
+    [[noreturn]] static void conflict(position where) {
+        fail(errc::duplicate_key, where, "Duplicate or conflicting TOML definition");
+    }
+
+    scope descend(scope parent, std::string name, position start, declaration kind) {
+        auto& children = parent.state->children;
+        auto at = parent.entries->find(name);
+        auto state = children.end();
+        const auto depth = parent.depth + 1;
+        if (at == parent.entries->end()) {
+            room(parent.entries->size(), start);
+            bounds.take(depth, start);
+            at = parent.entries->try_emplace(std::move(name)).first;
+            auto& child = at->second;
+            child.pos = start;
+            if (kind == declaration::array) child.value.emplace<node::array>();
+            else child.value.emplace<node::object>();
+            state = children.try_emplace(at->first).first;
+            state->second.kind = kind;
+        } else {
+            state = children.find(name);
+            if (state == children.end()) conflict(start);
+            auto& previous = state->second.kind;
+            if (kind == declaration::header) {
+                if (previous != declaration::implicit) conflict(start);
+                previous = kind;
+                at->second.pos = start;
+            } else if (kind == declaration::dotted) {
+                if (previous != declaration::implicit && previous != declaration::dotted) conflict(start);
+                previous = kind;
+            } else if (kind == declaration::array && previous != kind) conflict(start);
+        }
+
+        auto& status = state->second;
+        if (status.kind == declaration::array) {
+            auto& values = std::get<node::array>(at->second.value);
+            if (kind == declaration::array) {
+                room(values.size(), start);
+                bounds.take(depth + 1, start);
+                // Only the most recent array element can be extended.
+                status.children.clear();
+                auto& element = values.emplace_back();
+                element.value.emplace<node::object>();
+                element.pos = start;
+            }
+            return {&std::get<node::object>(values.back().value), &status, depth + 1};
+        }
+        return {&std::get<node::object>(at->second.value), &status, depth};
+    }
+
+    // Dotted paths are iterative. No unbounded vector of key fragments is built.
+    scope statement(scope base, bool header) {
+        const auto begin = pos;
+        if (header) advance();
+        const bool sequence = header && take('[');
+        scope current = base;
+        for (;;) {
+            spaces();
+            const auto at = pos;
+            auto key = key_part();
+            spaces();
+            if (take('.')) {
+                current = descend(current, std::move(key), at,
+                                  header ? declaration::implicit : declaration::dotted);
+                continue;
+            }
+            if (header) {
+                expect(']', "Unclosed TOML table header");
+                if (sequence) expect(']', "Unclosed TOML array of tables header");
+                return descend(current, std::move(key), begin,
+                               sequence ? declaration::array : declaration::header);
+            }
+            expect('=', "Expected '=' after TOML key");
+            spaces();
+            auto hint = current.entries->lower_bound(key);
+            if (hint != current.entries->end() && hint->first == key) conflict(at);
+            room(current.entries->size(), at);
+            auto val = value(current.depth + 1);
+            current.entries->emplace_hint(hint, std::move(key), std::move(val));
+            return base;
+        }
+    }
+
+    node array(position start, std::size_t depth) {
+        advance();
+        node::array values;
+        skip_lines();
+        while (!take(']')) {
+            room(values.size(), pos);
+            values.push_back(value(depth + 1));
+            skip_lines();
+            if (take(']')) break;
+            expect(',', "Expected ',' or ']' in TOML array");
+            skip_lines();
+        }
+        return {std::move(values), start};
+    }
+
+    node inline_table(position start, std::size_t depth) {
+        advance();
+        node::object obj;
+        table_state local;
+        spaces();
+        if (!take('}')) {
+            for (;;) {
+                statement({&obj, &local, depth}, false);
+                spaces();
+                if (take('}')) break;
+                expect(',', "Expected ',' or '}' in TOML inline table");
+            }
+        }
+        return {std::move(obj), start};
+    }
+
+    node value(std::size_t depth) {
+        const auto start = pos;
+        bounds.take(depth, start);
+        if (peek() == '"' || peek() == '\'') return {quoted(false), start};
+        if (peek() == '[') return array(start, depth);
+        if (peek() == '{') return inline_table(start, depth);
+
+        const auto begin = offset;
+        while (!done()) {
+            const char c = peek();
+            if (c == ' ' && offset - begin == 10 && input[begin + 4] == '-' && input[begin + 7] == '-' &&
+                offset + 1 < input.size() && input[offset + 1] >= '0' && input[offset + 1] <= '9') {
+                advance();
+                continue;
+            }
+            if (blank(c) || line_break(c) || c == '#' || c == ',' || c == ']' || c == '}') break;
+            advance();
+        }
+        const auto token = input.substr(begin, offset - begin);
+        if (token.empty()) fail(errc::syntax, start, "Expected TOML value");
+        if (token == "true") return {true, start};
+        if (token == "false") return {false, start};
+        return parse_toml_scalar(token, start);
+    }
+
+public:
+    toml_reader(std::string_view text, budget& b) : input(text), bounds(b) {}
+
+    node read() {
+        bounds.take(0, pos);
+        node::object data;
+        table_state state;
+        const scope root{&data, &state, 0};
+        scope active = root;
+        skip_lines();
+        while (!done()) {
+            if (peek() == '[') active = statement(root, true);
+            else statement(active, false);
+            spaces();
+            comment();
+            if (!done() && !newline()) fail(errc::syntax, pos, "Expected end of TOML line");
+            skip_lines();
+        }
+        return {std::move(data), {}};
+    }
+};
 
 } // namespace
 
 node parse_toml(std::string_view input, budget& b) {
-    const vendor::impl::fconf_limits bounds{
-        (std::min)(b.lim.max_depth, std::size_t{64}),
-        b.used >= b.lim.max_nodes ? 0 : b.lim.max_nodes - b.used,
-        b.lim.max_container_size, b.lim.max_key_bytes, b.lim.max_string_bytes
-    };
-    try {
-        vendor::table tree = vendor::impl::parser{
-            vendor::impl::utf8_reader{input, std::string_view{}}, bounds
-        };
-        return convert_toml(tree, b, 0);
-    } catch (const vendor::impl::fconf_limit_error& e) {
-        fail(errc::limit_exceeded, at(e.where), "TOML input exceeds configured limits");
-    } catch (const vendor::parse_error& e) {
-        // Diagnostics supplied by toml++ can include the actual value or key.
-        const auto pos = at(e.source().begin);
-        auto reason = e.description();
-        if (auto split = reason.find(": "); split != std::string_view::npos)
-            reason.remove_prefix(split + 2);
-        if (reason.starts_with("cannot redefine existing ") || reason.starts_with("cannot insert "))
-            fail(errc::duplicate_key, pos, "Duplicate or conflicting TOML definition");
-        if (reason.ends_with("is not representable in 64 bits"))
-            fail(errc::out_of_range, pos, "TOML number is outside the supported range");
-        if (reason.starts_with("exceeds length limit of "))
-            fail(errc::limit_exceeded, pos, "TOML numeric token is too long");
-        fail(errc::syntax, pos, "Invalid TOML syntax");
-    }
+    return toml_reader{input, b}.read();
 }
 
 } // namespace fconf::detail

@@ -1,6 +1,6 @@
 # fconf
 
-Type-safe C++26 configuration library for TOML, JSON, JSONC, INI, CFG and .env files, with compile-time schemas, direct variable binding, nested groups and transactional updates.
+Dependency-free C++26 configuration library for TOML, JSON, JSONC, INI, CFG and .env files, with compile-time schemas, type-safe variable binding, nested groups and transactional updates.
 
 ## Bind existing variables
 
@@ -180,6 +180,8 @@ The file extension is matched case-insensitively. Override it with an explicit f
 | `.ini`, `.cfg` | One `key=value` assignment per line. Sections such as `[video.window]` and dotted keys create nested objects. |
 | `.env` | Flat assignments with optional `export`. Names match `[A-Za-z_][A-Za-z0-9_]*`. No shell evaluation, variable expansion or changes to the process environment. |
 
+The built-in TOML reader parses directly into the document tree. It supports quoted and dotted keys, multiline strings, mixed arrays, inline tables, arrays of tables, decimal and base-prefixed integers, floats, dates and times. It accepts LF and CRLF, normalizes multiline newlines to LF and truncates fractional seconds to nanoseconds. It targets TOML 1.0. Multiline inline tables and trailing commas in inline tables are outside this dialect. Newlines inside a value such as an array are allowed.
+
 INI, CFG and .env accept LF or CRLF and use the same value rules. Lowercase `true`, `false`, `null`, JSON numbers, double-quoted strings, arrays and objects are typed. Single quotes force literal text. Other bare tokens such as `00123` and `10ms` stay strings. An empty right-hand side is an empty string. Comments start with `#` or `;` at the beginning of a line or after whitespace outside quotes. Quote a color such as `color = "#ffffff"`. In INI and CFG, key segments allow ASCII letters, digits, underscores, hyphens and non-ASCII UTF-8 characters. Repeated explicit sections and attempts to extend inline objects fail.
 
 ## Validation and limits
@@ -201,7 +203,7 @@ Direct bindings stage conversions and checks before any assignment. They require
 
 ## Build
 
-The static library uses CMake and the standard library. The standalone build prefers C++26 when available. C++23 with `std::expected` and floating-point `std::from_chars` is the minimum. Enable exceptions and use standard floating-point semantics. The build downloads nothing.
+All parsers are implemented in C++ using only the standard library. CMake builds a static library without external packages. The standalone build prefers C++26 when available. C++23 with `std::expected` and floating-point `std::from_chars` is the minimum. Enable exceptions and use standard floating-point semantics. The build downloads nothing.
 
 ```cmake
 add_subdirectory(fconf)
@@ -217,5 +219,3 @@ ctest --test-dir build -C Release --output-on-failure
 ```
 
 An installed build supports `find_package(fconf CONFIG REQUIRED)` and the same target. Use `cmake --install build --config Release --prefix <prefix>`.
-
-The private TOML implementation is based on [toml++ v3.4.0](https://github.com/marzer/tomlplusplus/tree/v3.4.0). Changes marked `FCONF` in the bundled header add parser limits, UTF-8 byte columns and checks for malformed input and numeric conversion. Its MIT license is included in `third_party/tomlplusplus.LICENSE`.

@@ -113,26 +113,7 @@ class json_reader {
                 case 'n': append('\n'); break;
                 case 'r': append('\r'); break;
                 case 't': append('\t'); break;
-                case 'u': {
-                    const auto cp = code_point(at);
-                    if (cp <= 0x7f) {
-                        append(static_cast<char>(cp));
-                    } else {
-                        if (cp <= 0x7ff) {
-                            append(static_cast<char>(0xc0 | (cp >> 6)));
-                        } else {
-                            if (cp <= 0xffff) {
-                                append(static_cast<char>(0xe0 | (cp >> 12)));
-                            } else {
-                                append(static_cast<char>(0xf0 | (cp >> 18)));
-                                append(static_cast<char>(0x80 | ((cp >> 12) & 0x3f)));
-                            }
-                            append(static_cast<char>(0x80 | ((cp >> 6) & 0x3f)));
-                        }
-                        append(static_cast<char>(0x80 | (cp & 0x3f)));
-                    }
-                    break;
-                }
+                case 'u': append_utf8(code_point(at), append); break;
                 default: fail(errc::syntax, at, "invalid JSON string escape");
             }
         }

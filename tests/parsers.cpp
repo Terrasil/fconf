@@ -81,6 +81,86 @@ void line_tests() {
         CHECK(fails(s, format::env, errc::syntax));
 }
 
+void toml_strings() {
+    auto doc = parse(R"toml("x.y" = "a\t\u03B1\U0001F680"
+'' = 'C:\raw#path'
+joined = """
+left\
+
+    right""""
+literal = '''
+one\
+two''''
+)toml", format::toml);
+    CHECK(doc);
+    const auto& t = read<node::object>(doc->root());
+    CHECK(read<std::string>(t.at("x.y")) == "a\t\xce\xb1\xf0\x9f\x9a\x80");
+    CHECK(read<std::string>(t.at("")) == "C:\\raw#path");
+    CHECK(read<std::string>(t.at("joined")) == "leftright\"");
+    CHECK(read<std::string>(t.at("literal")) == "one\\\ntwo'");
+
+    auto pos = parse("# header\r\n'\xc3\xa9' = 42", format::toml);
+    CHECK(pos);
+    const auto& value = read<node::object>(pos->root()).at("\xc3\xa9");
+    CHECK(value.pos.line == 2 && value.pos.column == 8);
+    constexpr auto escaped = R"("\u0061"="\U0001F680")"sv;
+    CHECK(parse(escaped, format::toml, {.max_key_bytes = 1, .max_string_bytes = 4}));
+    CHECK(fails(escaped, format::toml, errc::limit_exceeded, {.max_string_bytes = 3}));
+    for (auto s : {R"(a="\q")", R"(a="\uD800")", R"(a="\U00110000")", R"("\u0000"=1)",
+                   "a='one\ntwo'", "a=\"\"\"open", "a='''open", "'''k'''=1", "# x\x7f", "a=1\rb=2"})
+        CHECK(!parse(s, format::toml));
+}
+
+void toml_scalars() {
+    auto doc = parse("n=[-9223372036854775808,0x7fff_ffff_ffff_ffff,0o755,0b10_10,+1_2.5e-1]\n"
+                     "d=2000-02-29 01:02:03.4500000009\n"
+                     "z=1979-05-27t07:32:00z\nt=23:59:59.500\n"
+                     "o=1979-05-27T07:32:00-07:30", format::toml);
+    CHECK(doc);
+    const auto& t = read<node::object>(doc->root());
+    const auto& n = read<node::array>(t.at("n"));
+    CHECK(n.size() == 5);
+    CHECK(read<std::int64_t>(n[0]) == (std::numeric_limits<std::int64_t>::min)());
+    CHECK(read<std::int64_t>(n[1]) == (std::numeric_limits<std::int64_t>::max)());
+    CHECK(read<std::int64_t>(n[2]) == 493 && read<std::int64_t>(n[3]) == 10);
+    CHECK(read<double>(n[4]) == 1.25);
+    const auto& d = read<temporal>(t.at("d"));
+    const auto& z = read<temporal>(t.at("z"));
+    CHECK(d.kind == temporal_kind::date_time && d.text == "2000-02-29T01:02:03.45");
+    CHECK(z.kind == temporal_kind::offset_date_time && z.text == "1979-05-27T07:32:00Z");
+    CHECK(read<temporal>(t.at("t")).text == "23:59:59.5");
+    CHECK(read<temporal>(t.at("o")).text == "1979-05-27T07:32:00-07:30");
+    for (auto s : {"01", "-0x1", "0x_1", "0o8", "0b2", "1__2", "1_", "1._5", ".1", "1.", "1e+",
+                   "9223372036854775808", "-9223372036854775809", "0x8000000000000000", "1e9999",
+                   "-inf", "+nan", "1900-02-29", "24:00:00", "12:34:56.", "2024-01-01T00:00:00+00:60"})
+        CHECK(!parse(std::string("a=") + s, format::toml));
+}
+
+void toml_tables() {
+    // Implicit parent tables may be declared later. Array headers target the latest parent.
+    auto doc = parse("[display.color]\nrgb=[1, # red\n 2,3,]\n[display]\nsize.w=640\nsize.h=480\n"
+                     "[[screen]]\n[[screen.mode]]\nid=1\n[[screen.mode]]\nid=2\n"
+                     "[[screen]]\n[[screen.mode]]\nid=3\n[screen.mode.extra]\nflag=true", format::toml);
+    CHECK(doc);
+    const auto& t = read<node::object>(doc->root());
+    const auto& display = read<node::object>(t.at("display"));
+    CHECK(read<node::object>(display.at("size")).size() == 2);
+    const auto& screens = read<node::array>(t.at("screen"));
+    CHECK(screens.size() == 2);
+    CHECK(read<node::array>(read<node::object>(screens[0]).at("mode")).size() == 2);
+    const auto& modes = read<node::array>(read<node::object>(screens[1]).at("mode"));
+    CHECK(modes.size() == 1);
+    const auto& mode = read<node::object>(modes[0]);
+    CHECK(read<std::int64_t>(mode.at("id")) == 3);
+    CHECK(read<bool>(read<node::object>(mode.at("extra")).at("flag")));
+    CHECK(parse("a={b.c=1,b.d=2}", format::toml));
+    for (auto s : {"a=1\n\"\\u0061\"=2", "a.b=1\n[a]", "[a]\n[a]", "[a]\n[[a]]", "[[a]]\n[a]",
+                   "a=[]\n[[a]]", "a={b=1}\na.c=2", "a={}\n[a.b]", "a={b={},b.c=1}",
+                   "a={x=1,}", "a={\nx=1}", "a=[1,,2]", "a=1 b=2", "a..b=1"})
+        CHECK(!parse(s, format::toml));
+    CHECK(fails("[[a]]\n[[a]]", format::toml, errc::limit_exceeded, {.max_container_size = 1}));
+}
+
 void toml_tests() {
     auto doc = parse("date=2024-02-29\n[[window]]\nwidth=0x780\n[[window]]\nwidth=800", format::toml);
     CHECK(doc);
@@ -133,6 +213,9 @@ void boundary_tests() {
 int main() {
     json_tests();
     line_tests();
+    toml_strings();
+    toml_scalars();
+    toml_tables();
     toml_tests();
     boundary_tests();
 }
